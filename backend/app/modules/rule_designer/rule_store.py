@@ -120,15 +120,27 @@ def _encrypt_day_partition_passwords(rule: Rule) -> None:
         if node.type not in (NodeType.LOOKUP, NodeType.ENRICHMENT) or node.lookup is None:
             continue
         cfg = node.lookup
-        if not cfg.day_partition_password:
-            continue
-        if cfg.day_partition_password_env_var:
-            raise ValueError(
-                f"node '{node.label or node.id}': pick one: a day-partition password env var, "
-                "or a typed password — not both"
-            )
-        cfg.day_partition_encrypted_password = secret_crypto.encrypt_secret(cfg.day_partition_password)
-        cfg.day_partition_password = None
+        if cfg.day_partition_password:
+            if cfg.day_partition_password_env_var:
+                raise ValueError(
+                    f"node '{node.label or node.id}': pick one: a day-partition Genie passkey name, "
+                    "or a typed password — not both"
+                )
+            cfg.day_partition_encrypted_password = secret_crypto.encrypt_secret(cfg.day_partition_password)
+            cfg.day_partition_password = None
+        elif cfg.day_partition_password_env_var and cfg.day_partition_encrypted_password:
+            # The admin switched this LOOKUP from a typed/stored password to
+            # a Genie passkey name (day_partition_password_env_var is now
+            # set) — without this, the OLD encrypted password stays stored
+            # and keeps silently winning forever, since
+            # day_partitioned_source._day_partition_excel_password()'s
+            # precedence is password > encrypted_password > Genie passkey,
+            # and this form has no other way to clear a once-saved
+            # encrypted value (it's write-only, never round-tripped back to
+            # the UI). Every rule save carries the LOOKUP's current config
+            # wholesale, so "the passkey name field is set, with no typed
+            # password" unambiguously means "stop using the old stored one".
+            cfg.day_partition_encrypted_password = None
 
 
 def upsert_rule(rule: Rule, actor: str) -> Rule:

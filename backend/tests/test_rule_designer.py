@@ -1653,6 +1653,38 @@ def test_upsert_rule_encrypts_a_typed_day_partition_password_and_clears_the_plai
     assert rule.workflow.nodes[1].lookup.day_partition_encrypted_password == saved_lookup.day_partition_encrypted_password
 
 
+def test_upsert_rule_switching_to_genie_passkey_clears_the_old_stored_encrypted_password(monkeypatch):
+    # Regression: an admin who previously typed/stored a day-partition
+    # password, then switches this LOOKUP to a Genie passkey name instead,
+    # must not have the OLD encrypted password silently keep winning —
+    # _day_partition_excel_password()'s precedence (password > encrypted >
+    # Genie passkey) would otherwise never reach the Genie tier at all.
+    from cryptography.fernet import Fernet
+    monkeypatch.setenv("REFERENCE_SECRETS_KEY", Fernet.generate_key().decode())
+
+    lookup = LookupConfig(
+        lookup_type=LookupType.EXACT, reference_source="day_partitioned",
+        day_partition_path_template="/mnt/x/%Y%m%d/TP Market Data.xlsx", day_partition_field="d",
+        day_partition_password="typed-in-plaintext",
+        join_keys=[{"source": "UTI", "reference": "UTI"}],
+        fields=[LookupFieldMap(source_column="Rate", output_field="Rate")],
+    )
+    rule = _rule(rule_id="DPXLSXPW3", name="DPXLSXPW3", workflow=Workflow(
+        nodes=[WorkflowNode(id="in", type=NodeType.INPUT), WorkflowNode(id="lk", type=NodeType.LOOKUP, lookup=lookup)],
+        edges=[WorkflowEdge(source="in", target="lk")],
+    ))
+    rule_store.upsert_rule(rule, "tester")
+    assert rule.workflow.nodes[1].lookup.day_partition_encrypted_password is not None
+
+    # Admin clears the typed password and fills in a Genie passkey name instead.
+    rule.workflow.nodes[1].lookup.day_partition_password_env_var = "SOME_GENIE_PASSKEY"
+    rule_store.upsert_rule(rule, "tester")
+
+    saved = rule.workflow.nodes[1].lookup
+    assert saved.day_partition_encrypted_password is None  # old ciphertext cleared
+    assert saved.day_partition_password_env_var == "SOME_GENIE_PASSKEY"
+
+
 def test_upsert_rule_rejects_day_partition_password_and_env_var_together():
     lookup = LookupConfig(
         lookup_type=LookupType.EXACT, reference_source="day_partitioned",
