@@ -585,6 +585,12 @@ class DayPartitionedColumnsBody(BaseModel):
     column_range: Optional[str] = None
     password_env_var: Optional[str] = None
     password: Optional[str] = None
+    # Optional — only consumed when password_env_var is set and no typed/
+    # stored password takes precedence, to resolve it as a Genie Auth
+    # passkey scoped to whoever's previewing (see peek_columns()). Absent
+    # on an older client, this just falls back to "" (a passkey preview
+    # fails with a clear error instead of a plain env-var lookup).
+    actor: Optional[str] = None
 
 
 @router.post("/lookup/day-partitioned/columns")
@@ -602,6 +608,7 @@ async def day_partitioned_columns(body: DayPartitionedColumnsBody):
         body.path_template, body.day_value, source_format=body.source_format,
         sheet_name=body.sheet_name, column_range=body.column_range,
         password_env_var=body.password_env_var, password=body.password,
+        user_psid=body.actor or "",
     )
     return {"columns": columns, "error": error}
 

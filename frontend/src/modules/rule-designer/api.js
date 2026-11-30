@@ -53,6 +53,7 @@ export const rd = {
       column_range: xlsxOpts.columnRange || null,
       password_env_var: xlsxOpts.passwordEnvVar || null,
       password: xlsxOpts.password || null,
+      actor: xlsxOpts.actor || null,
     }),
 
   rules: (product) => get("/rules", { product }),

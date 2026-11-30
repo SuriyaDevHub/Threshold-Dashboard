@@ -16,3 +16,7 @@ openpyxl>=3.1
 msoffcrypto-tool>=5.3
 # --- Rule Designer: .xlsb (Excel Binary Workbook) support alongside xlsx ---
 pyxlsb>=1.0
+# --- Rule Designer: Genie Auth client (day-partitioned LOOKUP passkey
+# resolution) — ported verbatim from the production client, which uses
+# requests rather than this app's own httpx. ---
+requests>=2.31

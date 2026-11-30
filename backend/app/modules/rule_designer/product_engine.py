@@ -93,7 +93,7 @@ def evaluate_rows(product: str, rows: List[dict], actor: str,
     for rule in active_rules:
         records, _, _ = workflow_engine.run_workflow(
             rule.workflow, rows, reference_store.reference_loader,
-            record_id_field=record_id_field, explain_sample_cap=total,
+            record_id_field=record_id_field, explain_sample_cap=total, user_psid=actor,
         )
         per_rule_by_record[rule.rule_id] = {str(r.record_id): r for r in records}
 
@@ -213,7 +213,9 @@ def evaluate_record(product: str, record: dict, actor: str,
 
     matches = []  # [(rule, RecordResult)] in priority order
     for rule in active_rules:
-        records, _, _ = workflow_engine.run_workflow(rule.workflow, rows, reference_store.reference_loader)
+        records, _, _ = workflow_engine.run_workflow(
+            rule.workflow, rows, reference_store.reference_loader, user_psid=actor,
+        )
         rec = records[-1] if records else None
         if rec is not None and rec.matched:
             matches.append((rule, rec))

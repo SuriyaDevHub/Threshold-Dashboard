@@ -1410,7 +1410,8 @@ def test_load_day_rows_xlsx_reads_both_column_ranges_as_independent_sources(tmp_
     xlsx_path = day_dir / "TP Market Data.xlsx"
     xlsx_path.write_bytes(_encrypt_xlsx_bytes(plain, "tp-secret"))
     template = str(tmp_path / "%Y%m%d" / "TP Market Data.xlsx")
-    monkeypatch.setenv("TP_XLSX_PW", "tp-secret")
+    monkeypatch.setattr(day_partitioned_source, "get_genie_auth_client",
+                         lambda user_psid: type("C", (), {"get_pass_value": lambda self, pk: "tp-secret"})())
 
     left = day_partitioned_source.load_day_rows(
         template, "2026-11-24", ["Site"],
@@ -1437,13 +1438,27 @@ def test_load_day_rows_infers_xlsx_format_from_extension(tmp_path, monkeypatch):
 
 
 def test_get_day_index_reads_xlsx_via_config_fields(tmp_path, monkeypatch):
+    # day_partition_password_env_var now names a Genie Auth passkey,
+    # resolved via get_genie_auth_client(user_psid).get_pass_value(...) —
+    # NOT a plain OS env var (confirmed by monkeypatching the real env var
+    # below to something else; if the old os.getenv() path were still
+    # live, this test would read the wrong password and fail to decrypt).
     plain = _make_xlsx_bytes("TP Market Data", [("Site", "COF"), ("LDN", 1.5)])
     day_dir = tmp_path / "20261124"
     day_dir.mkdir()
     xlsx_path = day_dir / "TP Market Data.xlsx"
     xlsx_path.write_bytes(_encrypt_xlsx_bytes(plain, "tp-secret"))
     template = str(tmp_path / "%Y%m%d" / "TP Market Data.xlsx")
-    monkeypatch.setenv("TP_XLSX_PW2", "tp-secret")
+    monkeypatch.setenv("TP_XLSX_PW2", "not-the-real-password")
+
+    calls = []
+
+    class _FakeGenieClient:
+        def get_pass_value(self, passkey):
+            calls.append(passkey)
+            return "tp-secret"
+
+    monkeypatch.setattr(day_partitioned_source, "get_genie_auth_client", lambda user_psid: _FakeGenieClient())
 
     cfg = LookupConfig(
         lookup_type=LookupType.EXACT, reference_source="day_partitioned",
@@ -1453,10 +1468,11 @@ def test_get_day_index_reads_xlsx_via_config_fields(tmp_path, monkeypatch):
         join_keys=[{"source": "site", "reference": "Site"}],
         fields=[LookupFieldMap(source_column="COF", output_field="CofRate")],
     )
-    idx = day_partitioned_source.get_day_index(template, "2026-11-24", cfg)
+    idx = day_partitioned_source.get_day_index(template, "2026-11-24", cfg, user_psid="alice")
     outcome = lookup_engine.apply_lookup({"site": "LDN"}, idx)
     assert outcome.status == "matched"
     assert outcome.fields_added == {"CofRate": 1.5}
+    assert calls == ["TP_XLSX_PW2"]  # the field's value was treated as a passkey NAME, not read as an env var
 
 
 def test_peek_columns_xlsx_returns_real_header(tmp_path, monkeypatch):
@@ -4882,3 +4898,263 @@ def test_dashboard_rule_usage_route_applies_date_from_date_to_query_params(tmp_p
     assert body["latest_date"] == "2026-09-20"
     by_id = {r["rule_id"]: r for r in product["rules"]}
     assert by_id["OAR-TESTPROD-001"]["hits"] == 1
+
+
+# --------------------------------------------------------------------------
+# Genie Auth client + day-partitioned passkey resolution
+# --------------------------------------------------------------------------
+
+class _FakeGenieResponse:
+    def __init__(self, status_code=200, json_body=None, text_body=None, content_type="application/json"):
+        self.status_code = status_code
+        self._json_body = json_body
+        self.text = text_body if text_body is not None else ("" if json_body is None else "")
+        self.headers = {"Content-Type": content_type}
+
+    def json(self):
+        return self._json_body
+
+    def raise_for_status(self):
+        if self.status_code >= 300:
+            import requests
+            raise requests.HTTPError(f"status {self.status_code}")
+
+
+def _genie_client(**overrides):
+    from app.core.services.genie_auth_client import GenieAuthClient, GenieAuthConfig
+    cfg = GenieAuthConfig(base_url="https://genie.test", user_psid="alice", timeout_sec=5, verify_ssl=False,
+                           token_ttl_sec=1200, passvalue_ttl_sec=43200)
+    for k, v in overrides.items():
+        setattr(cfg, k, v)
+    return GenieAuthClient(cfg)
+
+
+def test_genie_get_token_calls_expected_url_and_params(monkeypatch):
+    calls = []
+
+    def fake_get(url, params=None, timeout=None, verify=None, headers=None):
+        calls.append({"url": url, "params": params, "headers": headers})
+        return _FakeGenieResponse(json_body="tok-123")
+
+    monkeypatch.setattr("requests.get", fake_get)
+    client = _genie_client()
+    token = client._get_token()  # noqa: SLF001
+    assert token == "tok-123"
+    assert calls[0]["url"] == "https://genie.test/UserAuthData/GetToken"
+    assert calls[0]["params"] == {"UserPSID": "alice"}
+
+
+def test_genie_get_token_raises_on_empty_token(monkeypatch):
+    monkeypatch.setattr("requests.get", lambda *a, **k: _FakeGenieResponse(text_body="", content_type="text/plain"))
+    client = _genie_client()
+    with pytest.raises(RuntimeError):
+        client._get_token()  # noqa: SLF001
+
+
+def test_genie_ensure_token_is_cached_until_ttl_expires(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_get_token(self):
+        calls["n"] += 1
+        return f"tok-{calls['n']}"
+
+    monkeypatch.setattr("app.core.services.genie_auth_client.GenieAuthClient._get_token", fake_get_token)
+    client = _genie_client(token_ttl_sec=1000)
+    assert client._ensure_token() == "tok-1"  # noqa: SLF001
+    assert client._ensure_token() == "tok-1"  # still cached, no second call  # noqa: SLF001
+    assert calls["n"] == 1
+
+
+def test_genie_get_pass_value_caches_then_hits_token_and_passvalue_endpoints(monkeypatch):
+    requests_made = []
+
+    def fake_get(url, params=None, timeout=None, verify=None, headers=None):
+        requests_made.append(url)
+        if url.endswith("/GetToken"):
+            return _FakeGenieResponse(json_body="tok-abc")
+        assert headers == {"Authorization": "Bearer tok-abc"}
+        assert params == {"PassKey": "TP_MARKET_DATA_XLSX_PASSWORD"}
+        return _FakeGenieResponse(json_body="s3cret")
+
+    monkeypatch.setattr("requests.get", fake_get)
+    client = _genie_client()
+    value = client.get_pass_value("TP_MARKET_DATA_XLSX_PASSWORD")
+    assert value == "s3cret"
+    assert requests_made == ["https://genie.test/UserAuthData/GetToken", "https://genie.test/UserAuthData/PassValue"]
+
+    # Second call is served entirely from the passvalue cache — no further requests.
+    requests_made.clear()
+    assert client.get_pass_value("TP_MARKET_DATA_XLSX_PASSWORD") == "s3cret"
+    assert requests_made == []
+
+
+def test_genie_get_pass_value_refreshes_token_once_on_401(monkeypatch):
+    token_calls = {"n": 0}
+    passvalue_statuses = iter([401, 200])
+
+    def fake_get(url, params=None, timeout=None, verify=None, headers=None):
+        if url.endswith("/GetToken"):
+            token_calls["n"] += 1
+            return _FakeGenieResponse(json_body=f"tok-{token_calls['n']}")
+        status = next(passvalue_statuses)
+        if status == 401:
+            return _FakeGenieResponse(status_code=401, text_body="unauthorized", content_type="text/plain")
+        return _FakeGenieResponse(json_body="s3cret")
+
+    monkeypatch.setattr("requests.get", fake_get)
+    client = _genie_client()
+    assert client.get_pass_value("SOME_PASSKEY") == "s3cret"
+    assert token_calls["n"] == 2  # initial token, then one refresh after the 401
+
+
+def test_genie_get_pass_value_strips_quotes_from_text_response(monkeypatch):
+    def fake_get(url, params=None, timeout=None, verify=None, headers=None):
+        if url.endswith("/GetToken"):
+            return _FakeGenieResponse(json_body="tok-abc")
+        return _FakeGenieResponse(text_body='"quoted-secret"  ', content_type="text/plain")
+
+    monkeypatch.setattr("requests.get", fake_get)
+    client = _genie_client()
+    assert client.get_pass_value("SOME_PASSKEY") == "quoted-secret"
+
+
+def test_genie_get_pass_value_raises_on_blank_passkey():
+    client = _genie_client()
+    with pytest.raises(ValueError):
+        client.get_pass_value("")
+
+
+def test_genie_auth_singleton_builds_client_from_settings_and_caches_per_user(monkeypatch):
+    from app.core.services import genie_auth_singleton
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "GenieAuthAPIBaseURL", "https://genie.example")
+    monkeypatch.setattr(settings, "GENIE_AUTH_TIMEOUT_SEC", 7.0)
+    monkeypatch.setattr(settings, "GENIE_AUTH_VERIFY_SSL", True)
+    monkeypatch.setattr(settings, "GENIE_AUTH_TOKEN_TTL_SEC", 111)
+    monkeypatch.setattr(settings, "GENIE_AUTH_PASSVALUE_TTL_SEC", 222)
+    genie_auth_singleton.clear_genie_auth_cache()
+
+    client_a = genie_auth_singleton.get_genie_auth_client("alice")
+    client_a_again = genie_auth_singleton.get_genie_auth_client("alice")
+    client_b = genie_auth_singleton.get_genie_auth_client("bob")
+
+    assert client_a is client_a_again  # cached per user_psid
+    assert client_a is not client_b
+    assert client_a.cfg.base_url == "https://genie.example"
+    assert client_a.cfg.user_psid == "alice"
+    assert client_a.cfg.timeout_sec == 7.0
+    assert client_a.cfg.verify_ssl is True
+    assert client_a.cfg.token_ttl_sec == 111
+    assert client_a.cfg.passvalue_ttl_sec == 222
+    genie_auth_singleton.clear_genie_auth_cache()
+
+
+def test_resolve_day_partition_password_calls_genie_with_user_psid(monkeypatch):
+    calls = []
+
+    class _FakeClient:
+        def get_pass_value(self, passkey):
+            calls.append(passkey)
+            return "resolved-secret"
+
+    monkeypatch.setattr(day_partitioned_source, "get_genie_auth_client", lambda user_psid: (
+        calls.append(("user_psid", user_psid)) or _FakeClient()
+    ))
+    value = day_partitioned_source._resolve_day_partition_password("MY_PASSKEY", "alice")  # noqa: SLF001
+    assert value == "resolved-secret"
+    assert calls == [("user_psid", "alice"), "MY_PASSKEY"]
+
+
+def test_resolve_day_partition_password_blank_passkey_returns_none():
+    assert day_partitioned_source._resolve_day_partition_password(None, "alice") is None  # noqa: SLF001
+    assert day_partitioned_source._resolve_day_partition_password("", "alice") is None  # noqa: SLF001
+
+
+def test_resolve_day_partition_password_genie_failure_is_a_clear_value_error(monkeypatch):
+    class _FailingClient:
+        def get_pass_value(self, passkey):
+            raise RuntimeError("Genie is down")
+
+    monkeypatch.setattr(day_partitioned_source, "get_genie_auth_client", lambda user_psid: _FailingClient())
+    with pytest.raises(ValueError, match="MY_PASSKEY"):
+        day_partitioned_source._resolve_day_partition_password("MY_PASSKEY", "alice")  # noqa: SLF001
+
+
+def test_day_partition_excel_password_precedence_prefers_encrypted_over_genie(monkeypatch):
+    # A stored encrypted_password must win over a configured Genie passkey,
+    # unchanged from today's password > encrypted_password > password_env_var
+    # ordering — and the Genie client must never even be called in this case.
+    def fail(user_psid):
+        raise AssertionError("Genie should not have been called — encrypted_password takes precedence")
+
+    monkeypatch.setattr(day_partitioned_source, "get_genie_auth_client", fail)
+    password, encrypted = day_partitioned_source._day_partition_excel_password(  # noqa: SLF001
+        "SOME_PASSKEY", "cipher-text", None, "alice",
+    )
+    assert password is None
+    assert encrypted == "cipher-text"
+
+
+def test_day_partition_excel_password_precedence_prefers_typed_over_genie(monkeypatch):
+    def fail(user_psid):
+        raise AssertionError("Genie should not have been called — a typed password takes precedence")
+
+    monkeypatch.setattr(day_partitioned_source, "get_genie_auth_client", fail)
+    password, encrypted = day_partitioned_source._day_partition_excel_password(  # noqa: SLF001
+        "SOME_PASSKEY", None, "typed-pw", "alice",
+    )
+    assert password == "typed-pw"
+    assert encrypted is None
+
+
+def test_day_partition_excel_password_resolves_genie_when_nothing_else_set(monkeypatch):
+    monkeypatch.setattr(day_partitioned_source, "get_genie_auth_client",
+                         lambda user_psid: type("C", (), {"get_pass_value": lambda self, pk: "genie-pw"})())
+    password, encrypted = day_partitioned_source._day_partition_excel_password(  # noqa: SLF001
+        "SOME_PASSKEY", None, None, "alice",
+    )
+    assert password == "genie-pw"
+    assert encrypted is None
+
+
+def test_run_workflow_threads_actor_as_user_psid_into_day_partitioned_lookup(tmp_path, monkeypatch):
+    # End-to-end: run_workflow()'s user_psid param reaches
+    # get_genie_auth_client() with the actor dry_run_service.run_dry_run()
+    # was called with — confirms the whole call chain is wired, not just
+    # the leaf function.
+    plain = _make_xlsx_bytes("Sheet1", [("Site", "Rate"), ("LDN", 1.0)])
+    day_dir = tmp_path / "20261124"
+    day_dir.mkdir()
+    (day_dir / "rates.xlsx").write_bytes(_encrypt_xlsx_bytes(plain, "tp-secret"))
+    template = str(tmp_path / "%Y%m%d" / "rates.xlsx")
+
+    seen_user_psids = []
+
+    class _FakeClient:
+        def get_pass_value(self, passkey):
+            return "tp-secret"
+
+    def fake_get_client(user_psid):
+        seen_user_psids.append(user_psid)
+        return _FakeClient()
+
+    monkeypatch.setattr(day_partitioned_source, "get_genie_auth_client", fake_get_client)
+
+    lookup = LookupConfig(
+        lookup_type=LookupType.EXACT, reference_source="day_partitioned",
+        day_partition_path_template=template, day_partition_field="cob",
+        day_partition_password_env_var="RATES_PASSKEY",
+        join_keys=[{"source": "site", "reference": "Site"}],
+        fields=[LookupFieldMap(source_column="Rate", output_field="Rate")],
+    )
+    wf = Workflow(nodes=[
+        WorkflowNode(id="in", type=NodeType.INPUT),
+        WorkflowNode(id="lk", type=NodeType.LOOKUP, lookup=lookup),
+    ], edges=[WorkflowEdge(source="in", target="lk")])
+
+    results, _, _ = workflow_engine.run_workflow(
+        wf, [{"site": "LDN", "cob": "2026-11-24"}], reference_store.reference_loader, user_psid="alice-the-actor",
+    )
+    assert results[0].final_record["Rate"] == 1.0
+    assert seen_user_psids == ["alice-the-actor"]

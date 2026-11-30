@@ -378,7 +378,11 @@ class LookupConfig(BaseModel):
     day_partition_source_format: Optional[str] = None  # None -> infer from the template's extension; "csv" | "xlsx" | "xlsb"
     day_partition_sheet_name: Optional[str] = None  # xlsx only
     day_partition_column_range: Optional[str] = None  # xlsx only, e.g. "A:I"
-    day_partition_password_env_var: Optional[str] = None  # xlsx only, NAME of a server env var
+    # xlsx only. NAME of a Genie Auth passkey, resolved live via
+    # app.core.services.genie_auth_singleton.get_genie_auth_client() — NOT
+    # a plain OS env var (see day_partitioned_source._resolve_day_partition_password()).
+    # Field name kept as-is to avoid a stored-data migration.
+    day_partition_password_env_var: Optional[str] = None
     day_partition_encrypted_password: Optional[str] = None  # xlsx only, Fernet ciphertext (secret_crypto.py) — never plaintext
     # Write-only: a just-typed plaintext password, present only in a
     # request body between the LookupConfigForm.jsx save and

@@ -69,6 +69,7 @@ export default function LookupConfigForm({ lookup, onChange, sourceFields, meta 
         columnRange: lookup.day_partition_column_range,
         passwordEnvVar: lookup.day_partition_password_env_var,
         password: lookup.day_partition_password,
+        actor,
       });
       setDayColumns(d.columns || []);
       setDayColumnsError(d.error || null);
@@ -311,10 +312,11 @@ export default function LookupConfigForm({ lookup, onChange, sourceFields, meta 
                 <input value={lookup.day_partition_column_range || ""}
                        onChange={(e) => set({ day_partition_column_range: e.target.value })}
                        placeholder="e.g. A:I" /></label>
-              <label className="control" style={{ minWidth: 260 }}><span>Password env var (optional)</span>
+              <label className="control" style={{ minWidth: 260 }}><span>Genie passkey name (optional)</span>
                 <input value={lookup.day_partition_password_env_var || ""}
                        onChange={(e) => set({ day_partition_password_env_var: e.target.value })}
                        placeholder="e.g. TP_MARKET_DATA_XLSX_PASSWORD"
+                       title="Resolved live via Genie Auth, scoped to whoever runs the dry run or evaluation — not a server environment variable."
                        disabled={!!(lookup.day_partition_password || "").trim()} /></label>
               <label className="control" style={{ minWidth: 180 }}><span>— or type a password</span>
                 <input type="password" value={lookup.day_partition_password || ""}
@@ -329,7 +331,7 @@ export default function LookupConfigForm({ lookup, onChange, sourceFields, meta 
             path, including the filename: %Y (4-digit year), %y (2-digit year), %m (01-12), %b/%B (Sep/September),
             %d (01-31). E.g. "/mnt/river/%Y/%B/trades_%Y%m%d.csv" → "/mnt/river/2026/September/trades_20260924.csv".
             So each record is looked up against its own day's file, however that file's path is actually laid out.
-            A path ending in .xlsx/.xlsm/.xlsb is read as Excel — password-protected is fine (name a server env var, or
+            A path ending in .xlsx/.xlsm/.xlsb is read as Excel — password-protected is fine (name a Genie passkey, or
             type a password directly in; it's encrypted before it's saved, never kept as plain text), and if one
             sheet holds two separate tables side by side, a second LOOKUP node with the same path/sheet and the
             other table's column range (e.g. "A:I" vs. "K:U") reads it as an independent source.

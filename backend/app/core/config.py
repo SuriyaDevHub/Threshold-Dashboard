@@ -73,6 +73,16 @@ class Settings:
     # product registry) — same bucket/region/endpoint as above, own prefix.
     RULE_DESIGNER_S3_PREFIX: str = os.getenv("RULE_DESIGNER_S3_PREFIX", "rule-designer/")
 
+    # --- Genie Auth (day-partitioned LOOKUP passkey resolution) ---
+    # A day-partitioned LOOKUP's "password env var" field now names a Genie
+    # Auth passkey, resolved live via genie_auth_client.py instead of a
+    # plain OS env var — see day_partitioned_source.py.
+    GenieAuthAPIBaseURL: str = os.getenv("GenieAuthAPIBaseURL", "")
+    GENIE_AUTH_TIMEOUT_SEC: float = float(os.getenv("GENIE_AUTH_TIMEOUT_SEC", "10"))
+    GENIE_AUTH_VERIFY_SSL: bool = os.getenv("GENIE_AUTH_VERIFY_SSL", "false").lower() == "true"
+    GENIE_AUTH_TOKEN_TTL_SEC: int = int(os.getenv("GENIE_AUTH_TOKEN_TTL_SEC", "1200"))
+    GENIE_AUTH_PASSVALUE_TTL_SEC: int = int(os.getenv("GENIE_AUTH_PASSVALUE_TTL_SEC", "43200"))
+
 
 @lru_cache
 def get_settings() -> Settings:

@@ -25,6 +25,7 @@ from datetime import datetime
 from itertools import chain
 from typing import Dict, List, Optional, Tuple
 
+from app.core.services.genie_auth_singleton import get_genie_auth_client
 from app.modules.rule_designer import lookup_engine, reference_store
 from app.modules.rule_designer.models import LookupConfig
 
@@ -89,6 +90,46 @@ def resolve_path(template: str, day_value: Optional[str]) -> Optional[str]:
     return parsed.strftime(template)
 
 
+def _resolve_day_partition_password(passkey: Optional[str], user_psid: str) -> Optional[str]:
+    """`day_partition_password_env_var`'s configured value always names a
+    Genie Auth passkey now, resolved live and scoped to whoever is running
+    this dry run/evaluation/preview — never a plain OS environment
+    variable. That tier is replaced outright, not supplemented: a real env
+    var of this same name being set on the server makes no difference.
+    reference_store.py's own env-var tier (used by static reference files,
+    configured separately via /reference-files/configure-source) is
+    untouched — this only affects day-partitioned LOOKUP sources.
+    Never caches or logs the resolved value beyond what GenieAuthClient
+    itself already does (see genie_auth_client.py)."""
+    if not passkey:
+        return None
+    try:
+        return get_genie_auth_client(user_psid).get_pass_value(passkey)
+    except Exception as exc:  # noqa: BLE001 — surfaced as a clear, specific error, never swallowed
+        raise ValueError(f"could not retrieve passkey '{passkey}' from Genie Auth: {exc}") from exc
+
+
+def _day_partition_excel_password(
+    password_env_var: Optional[str], encrypted_password: Optional[str],
+    password: Optional[str], user_psid: str,
+) -> Tuple[Optional[str], Optional[str]]:
+    """(password, encrypted_password) to actually pass to
+    reference_store.parse_xlsx_rows() — mirrors its own
+    _resolve_xlsx_password() precedence (password > encrypted_password >
+    password_env_var) while never forwarding password_env_var itself
+    (which that function would otherwise resolve as a plain OS env var):
+    the day-partitioned env-var tier is resolved HERE, via Genie, only
+    when neither a one-shot typed password nor a stored encrypted one is
+    present — so an existing saved encrypted password keeps working
+    exactly as before, and a Genie lookup is never made unless it's
+    actually needed."""
+    if password or encrypted_password:
+        return password, encrypted_password
+    if password_env_var:
+        return _resolve_day_partition_password(password_env_var, user_psid), None
+    return None, None
+
+
 def _find_header_line(fh, key_columns: List[str]) -> Optional[str]:
     """Scans up to `_MAX_HEADER_SCAN_LINES` lines for the header row,
     skipping any preamble garbage lines real extracts are known to carry
@@ -148,7 +189,7 @@ def _resolved_format(path: str, source_format: Optional[str]) -> str:
 def load_day_rows(template: str, day_value: Optional[str], key_columns: List[str], *,
                    source_format: Optional[str] = None, sheet_name: Optional[str] = None,
                    column_range: Optional[str] = None, password_env_var: Optional[str] = None,
-                   encrypted_password: Optional[str] = None) -> List[dict]:
+                   encrypted_password: Optional[str] = None, user_psid: str = "") -> List[dict]:
     """Rows for the file `day_value` resolves to, cached per (resolved
     path, mtime) so repeated records for the same day — in one batch, or
     across dry runs — never re-read the file from disk. Returns []
@@ -173,8 +214,12 @@ def load_day_rows(template: str, day_value: Optional[str], key_columns: List[str
             return cached[1]
     fmt = _resolved_format(path, source_format)
     if fmt != "csv":
+        resolved_password, resolved_encrypted = _day_partition_excel_password(
+            password_env_var, encrypted_password, None, user_psid,
+        )
         rows = reference_store.parse_xlsx_rows(
-            path, sheet_name, column_range, password_env_var, encrypted_password, source_format=fmt,
+            path, sheet_name, column_range,
+            encrypted_password=resolved_encrypted, password=resolved_password, source_format=fmt,
         )
     else:
         rows = _load_csv(path, key_columns)
@@ -186,7 +231,7 @@ def load_day_rows(template: str, day_value: Optional[str], key_columns: List[str
 def peek_columns(template: str, day_value: Optional[str], *, source_format: Optional[str] = None,
                   sheet_name: Optional[str] = None, column_range: Optional[str] = None,
                   password_env_var: Optional[str] = None, encrypted_password: Optional[str] = None,
-                  password: Optional[str] = None) -> Tuple[List[str], Optional[str]]:
+                  password: Optional[str] = None, user_psid: str = "") -> Tuple[List[str], Optional[str]]:
     """(columns, error) for the file `day_value` resolves to — reads just
     enough to find the header row and return its (whitespace-stripped)
     column names, so LookupConfigForm.jsx can populate join-key/enrich-
@@ -199,9 +244,11 @@ def peek_columns(template: str, day_value: Optional[str], *, source_format: Opti
     `password` is a one-shot, never-persisted preview password (e.g.
     typed into the form before it's ever saved/encrypted) — distinct from
     `encrypted_password`, which is the already-stored ciphertext for a
-    config that's been saved. Passed straight through to
-    reference_store.parse_xlsx_rows() via _resolve_xlsx_password()'s
-    precedence (password > encrypted_password > password_env_var)."""
+    config that's been saved. Precedence (see
+    _day_partition_excel_password()): password > encrypted_password >
+    password_env_var — where that last tier now means a Genie Auth
+    passkey (resolved live, scoped to `user_psid`), not a plain OS env
+    var."""
     path = resolve_path(template, day_value)
     if path is None:
         return [], f"'{day_value}' is not a recognizable date"
@@ -210,9 +257,12 @@ def peek_columns(template: str, day_value: Optional[str], *, source_format: Opti
     fmt = _resolved_format(path, source_format)
     if fmt != "csv":
         try:
+            resolved_password, resolved_encrypted = _day_partition_excel_password(
+                password_env_var, encrypted_password, password, user_psid,
+            )
             rows = reference_store.parse_xlsx_rows(
-                path, sheet_name, column_range, password_env_var, encrypted_password, password,
-                source_format=fmt,
+                path, sheet_name, column_range,
+                encrypted_password=resolved_encrypted, password=resolved_password, source_format=fmt,
             )
         except Exception as exc:  # noqa: BLE001 — best-effort preview, report back as text
             return [], str(exc)
@@ -234,7 +284,8 @@ def peek_columns(template: str, day_value: Optional[str], *, source_format: Opti
     return [], str(last_err) if last_err else f"could not read '{path}'"
 
 
-def get_day_index(template: str, day_value: Optional[str], config: LookupConfig) -> "lookup_engine.LookupIndex":
+def get_day_index(template: str, day_value: Optional[str], config: LookupConfig,
+                   user_psid: str = "") -> "lookup_engine.LookupIndex":
     """The built LookupIndex for the file `day_value` resolves to, cached
     per (resolved path, mtime, config signature) — so repeated
     run_workflow() calls for the same day (e.g. every trade in
@@ -276,6 +327,7 @@ def get_day_index(template: str, day_value: Optional[str], config: LookupConfig)
         column_range=config.day_partition_column_range,
         password_env_var=config.day_partition_password_env_var,
         encrypted_password=config.day_partition_encrypted_password,
+        user_psid=user_psid,
     )
     index = lookup_engine.build_index(rows, config)
     elapsed = time.monotonic() - started

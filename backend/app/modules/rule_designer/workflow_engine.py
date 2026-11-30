@@ -356,7 +356,8 @@ def _apply_upstream_derivations(workflow: Workflow, target_node_id: str, rows: L
     return enriched
 
 
-def _build_indexes(workflow: Workflow, rows: List[dict], reference_loader: ReferenceLoader) -> Dict[str, _NodeIndex]:
+def _build_indexes(workflow: Workflow, rows: List[dict], reference_loader: ReferenceLoader,
+                    user_psid: str = "") -> Dict[str, _NodeIndex]:
     indexes: Dict[str, _NodeIndex] = {}
     for node in workflow.nodes:
         if node.type in (NodeType.LOOKUP, NodeType.ENRICHMENT) and node.lookup:
@@ -383,7 +384,9 @@ def _build_indexes(workflow: Workflow, rows: List[dict], reference_loader: Refer
                 # rebuilt from scratch on every trade regardless.
                 days = {r.get(cfg.day_partition_field) for r in rows if r.get(cfg.day_partition_field)}
                 day_indexes = {
-                    day: day_partitioned_source.get_day_index(cfg.day_partition_path_template, day, cfg)
+                    day: day_partitioned_source.get_day_index(
+                        cfg.day_partition_path_template, day, cfg, user_psid=user_psid,
+                    )
                     for day in days
                 }
                 indexes[node.id] = _NodeIndex(day_indexes=day_indexes, day_field=cfg.day_partition_field)
@@ -535,6 +538,11 @@ def run_workflow(
     reference_loader: ReferenceLoader,
     record_id_field: Optional[str] = None,
     explain_sample_cap: Optional[int] = None,
+    # Whoever is actually running this (dry run's own actor, or the live
+    # evaluation caller's) — only consumed by a day-partitioned LOOKUP's
+    # Genie Auth passkey resolution (day_partitioned_source.py); every
+    # other node type ignores it entirely.
+    user_psid: str = "",
 ) -> Tuple[List[RecordResult], List[EnrichmentDiagnostic], DryRunSummary]:
     started = time.time()
     # No cap by default: datasets here are cached server-side and mock/sample
@@ -546,7 +554,7 @@ def run_workflow(
     order = topo_order(workflow)
     nodes_by_id = {n.id: n for n in workflow.nodes}
     incoming, outgoing = _build_adjacency(workflow)
-    indexes = _build_indexes(workflow, rows, reference_loader)
+    indexes = _build_indexes(workflow, rows, reference_loader, user_psid=user_psid)
     has_outcome_node = any(n.type == NodeType.OUTCOME for n in workflow.nodes)
 
     enrich_stats: Dict[str, Dict[str, Any]] = {
@@ -628,6 +636,7 @@ def run_workflow(
                         # pay this cost again either.
                         day_idx = day_partitioned_source.get_day_index(
                             node.lookup.day_partition_path_template, day_value, node.lookup,
+                            user_psid=user_psid,
                         )
                         nidx.day_indexes[day_value] = day_idx
                     outcome = lookup_engine.apply_lookup(wr, day_idx, None)

@@ -96,7 +96,7 @@ def run_dry_run(rule: Rule, dataset_id: str, actor: str, sample_mode: str = "ful
     cap = _FULL_MODE_EXPLAIN_CAP if sample_mode == "full" else None
     records, diagnostics, summary = workflow_engine.run_workflow(
         rule.workflow, rows, reference_store.reference_loader, record_id_field=record_id_field,
-        explain_sample_cap=cap,
+        explain_sample_cap=cap, user_psid=actor,
     )
 
     unmatched_by_field: Dict[str, List[Any]] = {}
