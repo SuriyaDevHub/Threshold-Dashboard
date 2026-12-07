@@ -645,6 +645,60 @@ def test_lookup_interpolated_duplicate_nodes_per_curve_key_are_not_flagged_as_du
     assert idx.duplicate_keys == {}
 
 
+def test_lookup_interpolated_field_with_gap_at_exact_tenor_falls_back_to_neighbors():
+    # BidLow has no quote at day 60 (the exact tenor hit) but AskHigh
+    # does — each field must find its own nearest available data
+    # independently: BidLow should interpolate around its own gap using
+    # days 30/90, while AskHigh uses its own exact 60-day quote directly,
+    # on the very same record.
+    ref_rows = [
+        {"CurveKey": "USDCOF", "DaysToMaturity": 30, "BidLow": 1.0, "AskHigh": 1.5},
+        {"CurveKey": "USDCOF", "DaysToMaturity": 60, "BidLow": None, "AskHigh": 2.0},
+        {"CurveKey": "USDCOF", "DaysToMaturity": 90, "BidLow": 3.0, "AskHigh": 2.5},
+    ]
+    cfg = _curve_cfg(fields=[
+        LookupFieldMap(source_column="BidLow", output_field="BidLow"),
+        LookupFieldMap(source_column="AskHigh", output_field="AskHigh"),
+    ])
+    idx = lookup_engine.build_index(ref_rows, cfg)
+    out = lookup_engine.apply_lookup({"curve": "USDCOF", "tenor_days": 60}, idx)
+    assert out.status == "matched"
+    assert out.fields_added["BidLow"] == 2.0  # halfway 1.0 -> 3.0, skipping the blank at 60
+    assert out.fields_added["AskHigh"] == 2.0  # its own exact 60-day quote, unaffected by BidLow's gap
+
+
+def test_lookup_interpolated_field_with_no_data_anywhere_is_blank_others_unaffected():
+    ref_rows = [
+        {"CurveKey": "USDCOF", "DaysToMaturity": 30, "BidLow": None, "AskHigh": 1.5},
+        {"CurveKey": "USDCOF", "DaysToMaturity": 90, "BidLow": None, "AskHigh": 2.5},
+    ]
+    cfg = _curve_cfg(fields=[
+        LookupFieldMap(source_column="BidLow", output_field="BidLow"),
+        LookupFieldMap(source_column="AskHigh", output_field="AskHigh"),
+    ])
+    idx = lookup_engine.build_index(ref_rows, cfg)
+    out = lookup_engine.apply_lookup({"curve": "USDCOF", "tenor_days": 60}, idx)
+    assert out.status == "matched"  # the curve key itself still matched
+    assert out.fields_added["BidLow"] is None  # no usable data for this field anywhere on the curve
+    assert out.fields_added["AskHigh"] == 2.0  # unaffected by BidLow having none at all
+
+
+def test_build_index_interpolated_precomputes_sorted_per_field_points_once():
+    # White-box check on the performance refactor itself: build_index()
+    # must do the parsing/sorting once, not leave it for every lookup
+    # call to redo.
+    ref_rows = [
+        {"CurveKey": "USDCOF", "DaysToMaturity": 90, "TP": 4.0},
+        {"CurveKey": "USDCOF", "DaysToMaturity": 30, "TP": 1.0},
+        {"CurveKey": "USDCOF", "DaysToMaturity": 60, "TP": 2.0},
+    ]
+    idx = lookup_engine.build_index(ref_rows, _curve_cfg())
+    key = ("USDCOF",)
+    nodes = idx.interp_cache[key]
+    assert nodes.days == [30, 60, 90]
+    assert nodes.field_points["TP"] == [(30, 1.0), (60, 2.0), (90, 4.0)]
+
+
 def test_concat_and_composite_reference_key_feed_interpolated_lookup_end_to_end():
     ref_rows = [
         {"CurveA": "USD", "CurveB": "OIS", "DaysToMaturity": 30, "Rate": 1.0},

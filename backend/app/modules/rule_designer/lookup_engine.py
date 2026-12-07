@@ -9,6 +9,7 @@ list-of-dict rows, consistent with the rest of this codebase (no pandas).
 """
 from __future__ import annotations
 
+import bisect
 import datetime as _dt
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
@@ -128,11 +129,56 @@ def _to_date(v: Any) -> Optional[_dt.date]:
 
 
 @dataclass
+class _CurveNodes:
+    """Pre-parsed, pre-sorted state for ONE curve (one join-key tuple),
+    built once in build_index() — the earlier implementation re-parsed
+    and linearly scanned every node on every single record that matched
+    this curve, which dominates a large dry run's time once many records
+    share a handful of curves.
+
+    `days`/`rows_by_day` cover the WHOLE curve (every node with any
+    numeric interp_node_field value) — used only to decide whether a
+    target is genuinely outside the curve's range at all (interp_out_of_
+    range's clamp/reject), unchanged from before. `field_points` is
+    independent PER OUTPUT FIELD: only the (day, value) pairs where THAT
+    field actually has a usable (non-blank, numeric) value — a curve can
+    be fully quoted for one field (e.g. Ask High) while sparse for
+    another (e.g. Bid Low) at the very same node, so each field finds its
+    own nearest available data rather than sharing one bracket — see
+    _interpolate_field_points()."""
+    days: List[float] = field(default_factory=list)
+    rows_by_day: Dict[float, dict] = field(default_factory=dict)
+    field_points: Dict[str, List[Tuple[float, float]]] = field(default_factory=dict)
+
+
+def _build_curve_nodes(curve_rows: List[dict], config: LookupConfig) -> _CurveNodes:
+    days: List[float] = []
+    rows_by_day: Dict[float, dict] = {}
+    field_points: Dict[str, List[Tuple[float, float]]] = {fm.output_field: [] for fm in config.fields}
+    for row in curve_rows:
+        d = _to_num(row.get(config.interp_node_field))
+        if d is None:
+            continue
+        days.append(d)
+        rows_by_day.setdefault(d, row)
+        for fm in config.fields:
+            v = _to_num(row.get(fm.source_column))
+            if v is not None:
+                field_points[fm.output_field].append((d, v))
+    for pts in field_points.values():
+        pts.sort(key=lambda t: t[0])
+    return _CurveNodes(days=sorted(set(days)), rows_by_day=rows_by_day, field_points=field_points)
+
+
+@dataclass
 class LookupIndex:
     config: LookupConfig
     reference_rows: List[dict]
     exact_index: Dict[Tuple[Any, ...], List[dict]] = field(default_factory=dict)
     duplicate_keys: Dict[str, int] = field(default_factory=dict)
+    # INTERPOLATED only — one _CurveNodes per curve key, built once here
+    # rather than recomputed per record (see _CurveNodes' own docstring).
+    interp_cache: Dict[Tuple[Any, ...], _CurveNodes] = field(default_factory=dict)
 
     @property
     def is_keyed(self) -> bool:
@@ -151,11 +197,14 @@ def build_index(reference_rows: List[dict], config: LookupConfig) -> LookupIndex
         # problem for EXACT/COMPOSITE — two reference rows sharing one key
         # with no stated priority. For INTERPOLATED, many rows sharing one
         # key is the entire point (a curve's tenor ladder), not a conflict,
-        # so it's never computed for that lookup_type.
+        # so it's never computed for that lookup_type — _CurveNodes below
+        # is built instead.
         if config.lookup_type != LookupType.INTERPOLATED:
             idx.duplicate_keys = {
                 " · ".join(k): len(v) for k, v in idx.exact_index.items() if len(v) > 1
             }
+        else:
+            idx.interp_cache = {k: _build_curve_nodes(rows, config) for k, rows in idx.exact_index.items()}
     return idx
 
 
@@ -177,52 +226,78 @@ def _select_by_priority(candidates: List[dict], config: LookupConfig) -> dict:
     return candidates[0]
 
 
-def _interpolate_curve(record: dict, idx: LookupIndex, curve_rows: List[dict]) -> Tuple[bool, List[dict], str]:
-    """The INTERPOLATED branch of lookup_one(): `curve_rows` is every
-    reference row sharing the matched curve key (e.g. one curve's full
-    tenor ladder). Brackets the record's own numeric tenor between the
-    nearest lower/equal and next-higher node, by `interp_node_field`, and
-    returns a SINGLE synthetic candidate row whose keys are already the
-    `fields[].source_column` names the normal apply_lookup() matched-path
-    reads — so that path needs no awareness interpolation ever happened:
-    an exact node hit or a clamped edge returns that real row as-is (its
-    own column values ARE the answer, no arithmetic needed); only a true
-    in-between case computes a synthetic row at all."""
+def _interpolate_field_points(target: float, pts: List[Tuple[float, float]]) -> Tuple[Optional[float], str]:
+    """`pts`: ONE output field's own sorted (day, value) points — only the
+    days where THIS field actually has a usable value, independent of
+    every other field on the same curve (see _CurveNodes). Mirrors the
+    documented MM market-data approach exactly: use the exact tenor's
+    value if this field has one; otherwise bracket between the nearest
+    lower and upper tenor THIS FIELD has data at and linearly interpolate
+    by day-count weight; if this field has no usable data on one side at
+    all, its value is unavailable here — "if either bound is missing,
+    market data is treated as unavailable" — independent of whether other
+    fields on the same record found their own bracket fine.
+
+    Returns (value, note) — note is "" for a clean exact hit (so a fully-
+    populated curve's trail reads exactly as it did before this field-by-
+    field split existed)."""
+    if not pts:
+        return None, "no data for this field on this curve"
+    days = [d for d, _ in pts]
+    i = bisect.bisect_left(days, target)
+    if i < len(days) and days[i] == target:
+        return pts[i][1], ""
+    lo = pts[i - 1] if i > 0 else None
+    hi = pts[i] if i < len(pts) else None
+    if lo is None or hi is None:
+        return None, f"no data bracketing {target} for this field"
+    lo_d, lo_v = lo
+    hi_d, hi_v = hi
+    frac = (target - lo_d) / (hi_d - lo_d)
+    value = lo_v + (hi_v - lo_v) * frac
+    return value, f"interpolated between {lo_d} and {hi_d} (exact tenor unavailable for this field)"
+
+
+def _interpolate_curve(record: dict, idx: LookupIndex, curve_key: Tuple[Any, ...]) -> Tuple[bool, List[dict], str]:
+    """The INTERPOLATED branch of lookup_one(): `curve_key` is the
+    join-key tuple that matched (an idx.exact_index key), used to pull
+    this curve's pre-built _CurveNodes from idx.interp_cache — nothing
+    here re-parses or re-scans the curve's rows (build_index() already
+    did that once). Returns a SINGLE synthetic candidate row keyed by
+    `fields[].source_column`, exactly like before, so apply_lookup()
+    needs no awareness interpolation happened or which fields needed it.
+
+    Each output field finds its own nearest available data independently
+    (_interpolate_field_points) — a gap in one field's quotes at the
+    exact tenor never blocks, or gets blocked by, another field that has
+    full data there. Only the "is this target anywhere near this curve
+    at all" decision (clamp/reject) is made once for the whole row,
+    exactly as before."""
     config = idx.config
     target = _to_num(record.get(config.interp_source_field))
     if target is None:
         return False, [], f"{config.interp_source_field} is not numeric"
 
-    nodes = [(_to_num(r.get(config.interp_node_field)), r) for r in curve_rows]
-    nodes = [(n, r) for n, r in nodes if n is not None]
-    if not nodes:
+    nodes = idx.interp_cache.get(curve_key)
+    if nodes is None or not nodes.days:
         return False, [], f"curve has no numeric {config.interp_node_field} values"
 
-    exact = next((r for n, r in nodes if n == target), None)
-    if exact is not None:
-        return True, [exact], ""
-
-    below = [t for t in nodes if t[0] < target]
-    above = [t for t in nodes if t[0] > target]
-    lo = max(below, key=lambda t: t[0]) if below else None
-    hi = min(above, key=lambda t: t[0]) if above else None
-
-    if lo is None or hi is None:
-        edge = lo or hi
-        node_range = f"[{nodes[0][0]}, {nodes[-1][0]}]" if len(nodes) > 1 else f"[{nodes[0][0]}]"
+    if target < nodes.days[0] or target > nodes.days[-1]:
+        node_range = f"[{nodes.days[0]}, {nodes.days[-1]}]" if len(nodes.days) > 1 else f"[{nodes.days[0]}]"
         if config.interp_out_of_range == "reject":
             return False, [], f"{config.interp_source_field}={target} is outside the curve's range {node_range}"
-        return True, [edge[1]], f"{target} outside the curve's range {node_range} — clamped to nearest node"
+        edge_day = nodes.days[0] if target < nodes.days[0] else nodes.days[-1]
+        return True, [nodes.rows_by_day[edge_day]], \
+            f"{target} outside the curve's range {node_range} — clamped to nearest node"
 
-    lo_n, lo_row = lo
-    hi_n, hi_row = hi
-    frac = (target - lo_n) / (hi_n - lo_n)
     synthetic: Dict[str, Any] = {}
+    notes: List[str] = []
     for fm in config.fields:
-        lo_v = _to_num(lo_row.get(fm.source_column))
-        hi_v = _to_num(hi_row.get(fm.source_column))
-        synthetic[fm.source_column] = (lo_v + (hi_v - lo_v) * frac) if (lo_v is not None and hi_v is not None) else None
-    return True, [synthetic], f"interpolated between {lo_n} and {hi_n}"
+        value, note = _interpolate_field_points(target, nodes.field_points.get(fm.output_field, []))
+        synthetic[fm.source_column] = value
+        if note:
+            notes.append(f"{fm.output_field}: {note}")
+    return True, [synthetic], "; ".join(notes)  # "" when every field hit its exact tenor cleanly
 
 
 def _apply_source_defaults(record: dict, join_keys: List[Dict[str, Any]]) -> Optional[dict]:
@@ -305,6 +380,7 @@ def lookup_one(record: dict, idx: LookupIndex) -> Tuple[bool, List[dict], str]:
     if config.lookup_type in (LookupType.EXACT, LookupType.COMPOSITE, LookupType.SELF_GROUP, LookupType.INTERPOLATED):
         src_cols = _flat_source_columns(config.join_keys)
         k = _key_tuple(record, config.join_keys, "source")
+        used_key = k
         candidates = idx.exact_index.get(k, [])
         default_detail = ""
         if not candidates:
@@ -315,13 +391,14 @@ def lookup_one(record: dict, idx: LookupIndex) -> Tuple[bool, List[dict], str]:
                     default_candidates = idx.exact_index.get(k2, [])
                     if default_candidates:
                         candidates = default_candidates
+                        used_key = k2
                         default_detail = "matched using configured default value(s) for: " + ", ".join(
                             str(c) for c in _default_on_miss_columns(config.join_keys)
                         )
         if not candidates:
             return False, [], f"no reference row for key {dict(zip(src_cols, [record.get(c) for c in src_cols]))}"
         if config.lookup_type == LookupType.INTERPOLATED:
-            interp_matched, interp_candidates, interp_detail = _interpolate_curve(record, idx, candidates)
+            interp_matched, interp_candidates, interp_detail = _interpolate_curve(record, idx, used_key)
             if interp_matched and default_detail:
                 interp_detail = f"{default_detail}; {interp_detail}" if interp_detail else default_detail
             return interp_matched, interp_candidates, interp_detail
