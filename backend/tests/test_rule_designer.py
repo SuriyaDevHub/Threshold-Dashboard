@@ -62,6 +62,7 @@ def isolated_storage(tmp_path, monkeypatch):
         reference_store._lookup_index_cache.clear()  # noqa: SLF001
         day_partitioned_source._cache.clear()  # noqa: SLF001 — ditto, day-partitioned file/index caches
         day_partitioned_source._index_cache.clear()  # noqa: SLF001
+        day_partitioned_source._pw_cache.clear()  # noqa: SLF001 — ditto, resolved-Genie-passkey cache
         product_registry._load_cache_state = None  # noqa: SLF001 — ditto, product registry cache
 
         product_registry.create_product(TEST_PRODUCT, "Test Product", "seeded for tests", "tester")
@@ -74,6 +75,7 @@ def isolated_storage(tmp_path, monkeypatch):
         reference_store._lookup_index_cache.clear()  # noqa: SLF001
         day_partitioned_source._cache.clear()  # noqa: SLF001
         day_partitioned_source._index_cache.clear()  # noqa: SLF001
+        day_partitioned_source._pw_cache.clear()  # noqa: SLF001
         product_registry._load_cache_state = None  # noqa: SLF001
 
 
@@ -5111,6 +5113,64 @@ def test_resolve_day_partition_password_genie_failure_is_a_clear_value_error(mon
     monkeypatch.setattr(day_partitioned_source, "get_genie_auth_client", lambda user_psid: _FailingClient())
     with pytest.raises(ValueError, match="MY_PASSKEY"):
         day_partitioned_source._resolve_day_partition_password("MY_PASSKEY", "alice")  # noqa: SLF001
+
+
+def test_resolve_day_partition_password_cache_is_shared_across_different_user_psids():
+    # The passkey resolves to the same value no matter who's asking — so a
+    # second call for the SAME passkey, even under a DIFFERENT user_psid,
+    # must be served from _pw_cache with zero Genie calls, not just a
+    # second call under the SAME user_psid (which GenieAuthClient's own
+    # per-instance cache would already handle on its own).
+    calls = []
+
+    class _FakeClient:
+        def get_pass_value(self, passkey):
+            calls.append(passkey)
+            return "shared-secret"
+
+    def fake_get_client(user_psid):
+        calls.append(("get_genie_auth_client", user_psid))
+        return _FakeClient()
+
+    import app.modules.rule_designer.day_partitioned_source as dps
+    orig = dps.get_genie_auth_client
+    dps.get_genie_auth_client = fake_get_client
+    try:
+        v1 = dps._resolve_day_partition_password("SHARED_PASSKEY", "alice")  # noqa: SLF001
+        v2 = dps._resolve_day_partition_password("SHARED_PASSKEY", "bob")  # noqa: SLF001
+    finally:
+        dps.get_genie_auth_client = orig
+
+    assert v1 == v2 == "shared-secret"
+    # get_genie_auth_client (and therefore a fresh token/passvalue fetch)
+    # was reached exactly once — the second call, under a different
+    # user_psid, was served entirely from the shared passkey cache.
+    assert calls == [("get_genie_auth_client", "alice"), "SHARED_PASSKEY"]
+
+
+def test_resolve_day_partition_password_cache_respects_ttl_expiry(monkeypatch):
+    calls = {"n": 0}
+
+    class _FakeClient:
+        def get_pass_value(self, passkey):
+            calls["n"] += 1
+            return f"secret-{calls['n']}"
+
+    monkeypatch.setattr(day_partitioned_source, "get_genie_auth_client", lambda user_psid: _FakeClient())
+    monkeypatch.setattr(get_settings(), "GENIE_AUTH_PASSVALUE_TTL_SEC", 100)
+
+    fake_now = [1_000_000.0]
+    monkeypatch.setattr(day_partitioned_source.time, "time", lambda: fake_now[0])
+
+    v1 = day_partitioned_source._resolve_day_partition_password("TTL_PASSKEY", "alice")  # noqa: SLF001
+    fake_now[0] += 50  # still within TTL
+    v2 = day_partitioned_source._resolve_day_partition_password("TTL_PASSKEY", "alice")  # noqa: SLF001
+    fake_now[0] += 100  # past the 100s TTL
+    v3 = day_partitioned_source._resolve_day_partition_password("TTL_PASSKEY", "alice")  # noqa: SLF001
+
+    assert v1 == v2 == "secret-1"  # second call served from cache
+    assert v3 == "secret-2"  # cache expired — refetched
+    assert calls["n"] == 2
 
 
 def test_day_partition_excel_password_precedence_prefers_encrypted_over_genie(monkeypatch):

@@ -25,6 +25,7 @@ from datetime import datetime
 from itertools import chain
 from typing import Dict, List, Optional, Tuple
 
+from app.core.config import get_settings
 from app.core.services.genie_auth_singleton import get_genie_auth_client
 from app.modules.rule_designer import lookup_engine, reference_store
 from app.modules.rule_designer.models import LookupConfig
@@ -54,6 +55,22 @@ _cache: Dict[Tuple[str, str, str], Tuple[float, List[dict]]] = {}
 # join-key shape.
 _index_cache_lock = threading.Lock()
 _index_cache: Dict[Tuple[str, str], Tuple[float, "lookup_engine.LookupIndex"]] = {}
+
+# Resolved Genie passkey values, keyed by passkey name ALONE — deliberately
+# NOT per user_psid. GenieAuthClient's own _pass_cache (genie_auth_client.py)
+# is scoped to one client instance, and get_genie_auth_client() hands out one
+# instance PER user_psid — so if the user_psid behind a per-day check isn't
+# perfectly stable across calls (different actor per request, or simply more
+# distinct psids than that lru_cache's maxsize over time), every call gets a
+# cold client and re-fetches, even though the day's file is always protected
+# by the exact same passkey regardless of who's asking. This cache sits in
+# front of that and is shared across every caller: once any user_psid has
+# resolved a given passkey, every other call for that SAME passkey — any
+# user_psid, any day's file — is served from here with no Genie round trip,
+# until it expires. TTL mirrors GENIE_AUTH_PASSVALUE_TTL_SEC (same knob that
+# already governs how long GenieAuthClient itself would have kept it).
+_pw_cache_lock = threading.Lock()
+_pw_cache: Dict[str, Tuple[str, float]] = {}
 
 
 def parse_day(value: Optional[str]) -> Optional[datetime]:
@@ -99,14 +116,34 @@ def _resolve_day_partition_password(passkey: Optional[str], user_psid: str) -> O
     reference_store.py's own env-var tier (used by static reference files,
     configured separately via /reference-files/configure-source) is
     untouched — this only affects day-partitioned LOOKUP sources.
-    Never caches or logs the resolved value beyond what GenieAuthClient
-    itself already does (see genie_auth_client.py)."""
+
+    Checks `_pw_cache` (keyed by passkey alone, shared across every
+    user_psid) before ever reaching GenieAuthClient — the day's passkey is
+    the same value no matter which day's file or which user_psid is asking,
+    so a warm cache here means a multi-day dry run/batch never re-hits
+    Genie after the first day, even if user_psid varies between calls.
+    Printed (not logged — see get_day_index()'s own docstring for why) so a
+    HIT vs MISS is visible regardless of host logging config."""
     if not passkey:
         return None
+    now = time.time()
+    with _pw_cache_lock:
+        hit = _pw_cache.get(passkey)
+        if hit is not None and hit[1] > now:
+            print(f"[day_partitioned_source] passkey={passkey!r}: password cache HIT "
+                  f"(valid for {hit[1] - now:.0f}s more) — no Genie call made")
+            return hit[0]
+    started = time.monotonic()
     try:
-        return get_genie_auth_client(user_psid).get_pass_value(passkey)
+        value = get_genie_auth_client(user_psid).get_pass_value(passkey)
     except Exception as exc:  # noqa: BLE001 — surfaced as a clear, specific error, never swallowed
         raise ValueError(f"could not retrieve passkey '{passkey}' from Genie Auth: {exc}") from exc
+    ttl = get_settings().GENIE_AUTH_PASSVALUE_TTL_SEC
+    with _pw_cache_lock:
+        _pw_cache[passkey] = (value, now + ttl)
+    print(f"[day_partitioned_source] passkey={passkey!r}: password cache MISS — Genie call took "
+          f"{time.monotonic() - started:.2f}s (now cached for {ttl}s, shared across every user_psid)")
+    return value
 
 
 def _day_partition_excel_password(
@@ -214,13 +251,21 @@ def load_day_rows(template: str, day_value: Optional[str], key_columns: List[str
             return cached[1]
     fmt = _resolved_format(path, source_format)
     if fmt != "csv":
+        # _resolve_day_partition_password() (inside here) prints its own
+        # cache HIT/MISS + timing — isolating "time spent getting the
+        # password" from "time spent decrypting/parsing the file" below,
+        # since get_day_index()'s own timing print lumps both together and
+        # can't otherwise tell a slow Genie round trip apart from a slow
+        # xlsx decrypt.
         resolved_password, resolved_encrypted = _day_partition_excel_password(
             password_env_var, encrypted_password, None, user_psid,
         )
+        parse_started = time.monotonic()
         rows = reference_store.parse_xlsx_rows(
             path, sheet_name, column_range,
             encrypted_password=resolved_encrypted, password=resolved_password, source_format=fmt,
         )
+        print(f"[day_partitioned_source] path={path!r}: decrypt/parse took {time.monotonic() - parse_started:.2f}s")
     else:
         rows = _load_csv(path, key_columns)
     with _cache_lock:

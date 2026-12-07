@@ -57,14 +57,16 @@ class GenieAuthClient:
         url = f"{self.cfg.base_url.rstrip('/')}/UserAuthData/GetToken"
         logger.info("Genie Token Call psid=%s verify_ssl=%s", self.cfg.user_psid, self.cfg.verify_ssl)
 
+        started = time.monotonic()
         r = requests.get(
             url,
             params={"UserPSID": self.cfg.user_psid},
             timeout=self.cfg.timeout_sec,
             verify=self.cfg.verify_ssl,
         )
+        elapsed = time.monotonic() - started
 
-        logger.info("Genie Token Call status=%s", r.status_code)
+        logger.info("Genie Token Call status=%s elapsed=%.2fs", r.status_code, elapsed)
         r.raise_for_status()
 
         token = r.json() if "json" in (r.headers.get("Content-Type") or "").lower() else r.text
@@ -108,10 +110,12 @@ class GenieAuthClient:
             if hit:
                 val, exp = hit
                 if now < exp:
+                    logger.info("Genie PassValue passkey=%s: cache HIT (valid for %.0fs more)", passkey, exp - now)
                     return val
                 # expired
                 self._pass_cache.pop(passkey, None)
 
+        started = time.monotonic()
         token = self._ensure_token()
         url = f"{self.cfg.base_url.rstrip('/')}/UserAuthData/PassValue"
         r = requests.get(
@@ -139,5 +143,9 @@ class GenieAuthClient:
 
         with self._lock:
             self._pass_cache[passkey] = (value, now + float(self.cfg.passvalue_ttl_sec))
+
+        elapsed = time.monotonic() - started
+        logger.info("Genie PassValue passkey=%s: cache MISS — token+fetch took %.2fs (next cached for %ds)",
+                    passkey, elapsed, self.cfg.passvalue_ttl_sec)
 
         return value
